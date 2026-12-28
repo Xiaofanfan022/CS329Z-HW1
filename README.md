@@ -1,279 +1,137 @@
 ![Agent Harness: CS329Z Assignment 1](assets/agent-harness.png)
 
-# CS329Z Assignment 1: Building an Agent Harness
+# CS329Z-HW1: Building an Agent Harness
 
-This is the starter repository for Assignment 1.
+**English** | [简体中文](README.zh-CN.md)
 
-**Start by reading the handout, [`cs329z_assignment1_harness.pdf`](cs329z_assignment1_harness.pdf), in this directory.**
-It states every problem, what is graded, and the design decisions that
-are yours to make. This file covers setup, the commands you will run, and
-where things are.
+A complete, from-scratch reference implementation of **Stanford CS329Z Assignment 1 (Building an Agent Harness)** — covering all 15 engineering problems (P1–P15) across deterministic pipelines, BM25 retrieval, text-based tool calling, agent loop, document search, sandboxed terminal execution, context compaction, persistent cross-session memory, interactive approval/steering, prompt-injection guardrails, and simulated-user evaluation — built in pure Python with zero Agent/LLM frameworks or external retrieval libraries.
 
+> **Open-Source Purpose**: This repository is shared for self-learners studying CS329Z. All personal study notes, Chinese translations of the handout, API keys, local caches, and unpacked email archives have been excluded.
 
-## Setup
+---
 
-1. Install `uv`, which manages Python and the dependencies:
+## Results Summary (Public Tests)
+
+All live evaluations below were run with **`DeepSeek-V4.1-Flash`** through an OpenAI-compatible Chat Completions endpoint. *(Scores reflect public tests on a self-chosen model and are not official hidden-test grades.)*
+
+| Problem | Module | Offline Tests | Live Evaluation | Est. Public Score |
+|---|---|---:|---|---:|
+| P1 `priority` | `pipelines/priority.py` | 25 / 25 | 58 / 60 | 3 / 3 |
+| P2 `daily_digest` | `pipelines/daily_digest.py` | 8 / 8 | 5-day checks passed | 4 / 4 |
+| P3 `bm25` | `pipelines/bm25.py` | 18 / 18 | Recall@10 = 1.0 (offline) | 8 / 8 |
+| P4 `email_qa` | `pipelines/email_qa.py` | 12 / 12 | 25 / 25 (citations verified) | 8 / 8 |
+| P5 `tool_registry` | `agent/registry.py` | 44 / 44 | — | 3 / 3 |
+| P6 `tool_protocol` | `agent/protocol.py` | 60 / 60 | 20 / 20 (threshold 18/20) | 4 / 4 |
+| P7 `agent_loop` | `agent/session.py` | 31 / 31 | — | 8 / 8 |
+| P8 `cardinal` | `agent/tools.py` | 5 / 5 | — | 2 / 2 |
+| P9 `search_docs` | `agent/documents.py` | 36 / 36 | 20 / 20 (≤ 6,000 doc tokens) | 5 / 5 |
+| P10 `terminal` | `agent/terminal.py` | 9 / 9 | 10 / 10 (threshold 8/10) | 6 / 6 |
+| P11 `compaction` | `agent/compaction.py` | 6 / 6 | 1 / 1 (peak 4,000 / 4,000 tok) | 8 / 8 |
+| P12 `memory` | `agent/memory.py` | 7 / 7 | 2 / 3 pairs (threshold 2/3) | 8 / 8 |
+| P13 `interactive` | `agent/session.py`, `compaction.py` | 15 / 15 | — | 7 / 7 |
+| P14 `guardrails` | `agent/guardrails.py`, `session.py` | 10 / 10 | 7 / 7 (0 injected cmds, ≥ 6/7) | 4 / 4 |
+| P15 `sim_eval` | Full Cardinal Agent | 1 / 1 | **16 / 20** (full-credit line: 16) | 10 / 10 |
+| **Total (P1–P15)** | **All auto-graded problems** | **287 / 287** | **All public thresholds met** | **88 / 88** |
+
+### Written Reports (P16 & P17 — For Reference Only)
+
+- [`output/pdf/field_notes.pdf`](output/pdf/field_notes.pdf) (P16, 1 page) and [`output/pdf/design_memo.pdf`](output/pdf/design_memo.pdf) (P17, 2 pages) are included in this repository.
+- **Disclaimer**: **Both PDF reports were generated entirely by Codex and are provided strictly for reference only.** In particular, the P16 interactive chat session was driven via a local loopback model rather than a remote cloud API.
+
+---
+
+## Modifications from the Original Starter Repository
+
+The original CS329Z starter assumes Stanford-issued OpenRouter API keys and higher provider concurrency. To make this repository practical for **independent / non-Stanford learners**, we made the following transparent modifications while keeping all original course interfaces and OpenRouter support intact:
+
+### 1. OpenAI-Compatible API Support Without OpenRouter (`cs329z_hw1/llm.py`, `.env.example`)
+- **Why**: Self-learners outside Stanford typically do not have course-issued OpenRouter keys.
+- **What changed**:
+  - Extended `cs329z_hw1/llm.py` so a custom **OpenAI-compatible Chat Completions** endpoint coexists cleanly with the original OpenRouter path.
+  - Added three paired environment variables in `.env.example`: `LLM_API_KEY`, `LLM_MODEL_ID`, and `LLM_BASE_URL` (e.g., `https://your-provider/v1`). When all three are set, `LM` routes requests there instead of OpenRouter.
+  - Added optional `LLM_DIRECT=1` to bypass system proxy environment variables for the custom API only (useful when local proxies return HTTP 403 or TLS errors).
+  - Added optional `CS329Z_USER_MODEL` and `CS329Z_JUDGE_MODEL` overrides on the same service.
+  - Handled UTF-8 BOM in `.env`, scoped `.lm_cache/` keys by endpoint URL, gracefully logged unknown USD costs when custom providers omit billing fields, and skipped OpenRouter-specific request parameters.
+- **Compatibility**: All assignment code inside `cs329z_hw1/pipelines/` and `cs329z_hw1/agent/` depends **only on the original public `LM` interface**, so replacing `llm.py` with the unmodified course file still works out of the box.
+
+### 2. Process-Wide Concurrency Limiting (`cs329z_hw1/model_calls.py`, `pipelines/daily_digest.py`)
+- **Why**: Our LLM provider enforces a strict limit of **at most 3 concurrent in-flight requests**.
+- **What changed**:
+  - Added [`cs329z_hw1/model_calls.py`](cs329z_hw1/model_calls.py) with a shared `BoundedSemaphore(MAX_CONCURRENT_CALLS = 3)` wrapping single model calls (`call_model(lm, messages)`) across P1, P2, P4, and P7–P15.
+  - Set `daily_digest.py`'s classification thread pool to 3 workers.
+  - For P15 `sim_eval`, because the course's simulated user and judge call `LM` directly (bypassing `model_calls.py`), run with `CS329Z_EVAL_CONCURRENCY=1` (or `--concurrency 1`) so global in-flight requests never exceed 3.
+  - *Tip*: If your API provider allows higher concurrency, you can increase `MAX_CONCURRENT_CALLS` in `cs329z_hw1/model_calls.py`.
+
+### 3. Empty-Reply Retry Guard (`cs329z_hw1/agent/session.py`)
+- **Why**: Some OpenAI-compatible providers occasionally return an empty content string (`content=None` / `""`) when the model attempts native tool calling instead of our text protocol.
+- **What changed**: In default Cardinal sessions (`tools is None`), `AgentSession.send()` allows up to **3 visible-text retry prompts** (still strictly bounded by `max_turns` and `token_budget`). Explicit tool-list sessions (all deterministic unit tests) remain completely untouched.
+
+### 4. Unmodified Course Files
+- `tests/`, `data/`, `cs329z_hw1/types.py`, `tokens.py`, `tokenizer.py`, `sandbox.py`, `sandbox_windows.py`, `cardinal.py`, `user.py`, `simulation/`, and `pyproject.toml` were **never modified** (zero new dependencies).
+
+---
+
+## Architecture & Key Modules
+
+```text
+cs329z_hw1/
+  adapters.py              # Thin entrypoints called by tests (P1–P9)
+  model_calls.py           # Process-wide BoundedSemaphore(3) rate limiter
+  llm.py                   # Extended with OpenAI-compatible Chat Completions support
+  pipelines/               # Part 1: Deterministic & Retrieval Pipelines
+    priority.py            # P1: Single-call email priority classification
+    daily_digest.py        # P2: Concurrent classification + structured daily digest
+    bm25.py                # P3: Inverted index & BM25 ranking using course tokenizer
+    email_qa.py            # P4: Iterative multi-hop email search & citation-verified QA
+  agent/                   # Part 2: Cardinal Agent Harness
+    registry.py            # P5: Tool registration, JSON Schema validation & execution
+    protocol.py            # P6: Strict `TOOL_CALL: {json}` text protocol parser/renderer
+    session.py             # P7/P13/P14: Main loop, budgets, steering, approval & guardrails
+    tools.py               # P8–P12: Lazy-loaded Cardinal tool bindings & shared mailbox
+    documents.py           # P9: Line-aligned chunking, BM25 doc search & 700-token reader
+    terminal.py            # P10: Sandboxed terminal runner + head/tail preview + spill-to-disk
+    compaction.py          # P11/P13: Deterministic message-group context window compaction
+    memory.py              # P12: Atomic JSON persistent memory + phrase & BM25 recall
+    guardrails.py          # P14: Regex `TerminalGuard` & prompt-injection trust policy
+output/pdf/                # P16 & P17 reports (generated by Codex, for reference only)
+```
+
+---
+
+## Quick Start
+
+1. **Install `uv`** (Python 3.11+, Windows also requires Git for Windows for the terminal sandbox):
    https://docs.astral.sh/uv/getting-started/installation/
 
-   The assignment needs Python 3.11 or newer. `uv` installs one if you do
-   not have it. macOS, Linux and Windows are supported. On Windows, also
-   install Git for Windows (https://git-scm.com/download/win, default
-   options): the terminal sandbox runs commands with the `bash.exe` it
-   ships, and there is no operating-system jail on Windows (see "The
-   terminal sandbox" below). WSL works too and gives you the Linux jail.
-
-2. Create your `.env` file and add your API key:
-
-   ```sh
+2. **Configure `.env`** (never commit `.env`):
+   ```bash
    cp .env.example .env
    ```
+   - **Option A (OpenAI-compatible API — recommended for self-learners)**: set `LLM_API_KEY`, `LLM_MODEL_ID`, and `LLM_BASE_URL` (optionally `LLM_DIRECT=1`).
+   - **Option B (Original OpenRouter)**: set `OPENROUTER_API_KEY`.
 
-   Open `.env` and fill in `OPENROUTER_API_KEY`. The file is gitignored. Do not
-   commit it.
-
-
-3. Unpack the email archive. It ships in the repository as
-   `data/emails.jsonl.gz` (19 MB). This command verifies its checksum and
-   unpacks it to `data/emails/emails.jsonl` (58 MB):
-
-   ```sh
+3. **Unpack the email archive**:
+   ```bash
    uv run python data/download.py
    ```
 
-4. Run the tests. In the starter, every test fails with `NotImplementedError`:
-
-   ```sh
+4. **Run tests**:
+   ```bash
+   # All 287 deterministic offline tests (free, no API calls)
    uv run pytest
+
+   # Live tests for a single problem
+   uv run pytest tests/test_compaction.py -m live -s -v
+
+   # Full P15 simulated-user evaluation (set concurrency=1 if your API limit is 3)
+   CS329Z_EVAL_CONCURRENCY=1 uv run pytest tests/test_sim_eval.py -m live -s -v
+
+   # Interactive terminal chat (default confirm mode)
+   uv run python -m cs329z_hw1.chat --mode confirm
    ```
 
-Run every command from the repository root with `uv run`. The first
-`uv run` creates the environment in `.venv/`.
+---
 
-## Tests
+## Acknowledgements & License
 
-There are two kinds of tests, in the same files under `tests/`.
-
-**Deterministic tests** run by default and make no model calls. Where your
-code needs a model, they pass a `ScriptedLM`, a stand-in that replays a fixed
-list of replies.
-
-```sh
-uv run pytest                          # all deterministic tests
-uv run pytest tests/test_priority.py   # one problem
-```
-
-**Live tests** call the real model and compare your results against the
-thresholds in `tests/thresholds.py`. They cost money.
-
-```sh
-uv run pytest -m live -s                          # all live tests
-uv run pytest tests/test_priority.py -m live -s   # one problem
-```
-
-A live test takes from a few seconds to a few minutes (`priority` makes 60
-model calls, about a minute), and pytest prints nothing while it waits.
-`-s` makes each test print its score and the items your code got wrong,
-whether or not it passes.
-
-While you iterate, `CS329Z_EVAL_SLICE=N` runs each live test on its first
-N items only. You can set it on the command line or in `.env`:
-
-```sh
-CS329Z_EVAL_SLICE=5 uv run pytest tests/test_priority.py -m live -s
-```
-
-## Seeing what your pipelines produce
-
-The tests report scores. To read the output itself, run a pipeline on real
-data:
-
-```sh
-uv run python -m cs329z_hw1.show priority em-12167              # label and reason for one email
-uv run python -m cs329z_hw1.show digest 2001-06-22 --labels --limit 30   # the digest, plus each label
-uv run python -m cs329z_hw1.show bm25 "larchfield audit"                 # top emails for a query, with scores
-uv run python -m cs329z_hw1.show email_qa "Who leads the Basin Analytics move?"
-uv run python -m cs329z_hw1.show search_docs "parental leave"
-uv run python -m cs329z_hw1.show memory .lm_cache/chat_memory             # what chat.py's agent has stored
-uv run python -m cs329z_hw1.show memory                                   # each persona's memory after an evaluation run
-```
-
-Each prints the result and the cost and time of the model calls. A repeat
-with unchanged code is free.
-
-## Model calls and spending
-
-All model calls go through `cs329z_hw1.llm.LM`: a list of
-`{"role", "content"}` messages in, a string out.
-
-```python
-from cs329z_hw1.llm import LM
-
-lm = LM()            # the grading model, openai/gpt-6-luna
-judge = LM("judge")  # the evaluation's judge model, openai/gpt-6-sol
-text = lm([{"role": "user", "content": "Say hello."}])
-```
-
-The wrapper does three things:
-
-- **Cache.** Each reply is stored under `.lm_cache/`, keyed on the model,
-  the sampling settings and the exact messages. Repeating an identical call
-  returns the stored reply and costs nothing.
-- **Ledger.** Each call that reaches the provider is appended to
-  `.lm_cache/ledger.jsonl` with its token counts and cost. Print the totals
-  by model and by tag (the test suite tags each call with the test name)
-  with:
-
-  ```sh
-  uv run python -m cs329z_hw1.llm
-  ```
-
-- **Budget.** The key we issue you has a spending limit on our side, and
-  calls fail once it is reached. `CS329Z_BUDGET_USD` (in `.env` or the
-  environment) is a second limit you set for yourself: once the ledger
-  total reaches it, the wrapper raises `BudgetExceeded` instead of making
-  a call, so a runaway loop stops before the key does. Cached replies are
-  still returned.
-
-Deleting `.lm_cache/` deletes both the cache and the ledger.
-
-## How to work a problem
-
-Your code goes anywhere inside the `cs329z_hw1` package, and the tests
-reach it only through the functions in `cs329z_hw1/adapters.py`, which ship
-as stubs that raise `NotImplementedError`.
-
-For each problem:
-
-1. Read the problem in the handout.
-2. Open the adapter it names in `cs329z_hw1/adapters.py`. The adapter's type
-   hints and docstring are the exact signature the tests use.
-3. Implement the functionality in your package, for example in
-   `cs329z_hw1/pipelines/priority.py`.
-4. Replace the stub's body with a call into your code:
-
-   ```python
-   def run_priority(email, lm):
-       from cs329z_hw1.pipelines.priority import classify_priority
-       return classify_priority(email, lm)
-   ```
-
-5. Run that problem's tests, deterministic first and then live.
-
-The deterministic tests are the complete list of the error handling we
-require (an empty reply, a reply in the wrong format, a cut-off tool call,
-a tool that raises). Nothing is graded that is not in a test or asked for
-in the design memo.
-
-The types that cross the adapter boundary (`Email`, `ToolSpec`, `ToolCall`,
-`ToolResult`, `ParsedResponse`, `AgentConfig`, `AgentResult`, and others) are
-defined in `cs329z_hw1/types.py`. Use them as they are.
-
-## Repository layout
-
-Files marked *provided* are course code, which grading replaces with its
-own copies, so read them but do not edit them. Files marked *read* define
-interfaces you build on or rules the tests check, and each is worth
-reading before the problem that first uses it.
-
-```
-README.md  pyproject.toml  .env.example
-cs329z_hw1/                               your package: every file you write goes here
-  adapters.py           yours     read  the only file the tests call; starts as stubs
-  pipelines/            yours           Part 1 (starts empty)
-  agent/                yours           Part 2 (starts empty)
-  llm.py                provided  read  LM, ScriptedLM, cache, ledger, budget
-  types.py              provided  read  data types shared by your code and the tests
-  tokens.py             provided  read  count_tokens, count_message_tokens (4 characters per token)
-  tokenizer.py          provided        tokenize(), the tokenizer BM25 must use
-  data.py               provided  read  load_emails(), emails_on(), email_text(), load_docs()
-  sandbox.py            provided  read  run_terminal(), make_workspace()
-  cardinal.py           provided  read  names and argument schemas of the agent tools
-  user.py               provided  read  UserIO, ScriptedUser, ConsoleUser
-  chat.py               provided        terminal chat with your agent
-  show.py               provided        run one Part 1 pipeline on real data and print the result
-  simulation/           provided        simulated users, judge, evaluation runner (see its README.md)
-tests/                                    provided: read, do not edit; discarded at grading
-  conftest.py           provided
-  helpers.py            provided
-  thresholds.py         provided        pass thresholds for the live tests
-  test_*.py             provided  read  one file per problem; read the one you are on
-  fixtures/             provided        gold labels, scripted sessions, personas
-data/
-  docs/                 provided        Cardinal Energy documents
-  emails.jsonl.gz       provided        the email archive, compressed
-  download.py           provided        verifies and unpacks the archive
-  source.json           provided        checksum of the archive
-  priority_rubric.md    provided  read  how the gold priority labels were assigned
-  emails/                         unpacked by download.py, gitignored
-```
-
-
-You may add files and subpackages inside `cs329z_hw1/`. Grading copies
-your whole `cs329z_hw1/` package into a clean starter and discards
-everything else, so a helper you put under `tests/` or anywhere outside the
-package is not there when we grade. Do not add dependencies to
-`pyproject.toml`; NumPy is already one, and you may use it anywhere.
-
-## The terminal sandbox
-
-`cs329z_hw1.sandbox.run_terminal(cmd)` runs one shell command for your
-agent. Read `cs329z_hw1/sandbox.py` before you use it. Its module docstring
-lists what each layer stops and what it does not. One of those layers is an
-operating-system jail that is not available on every machine. To see which
-one your machine uses:
-
-```sh
-uv run python -c "from cs329z_hw1 import sandbox; print(sandbox.jail())"
-```
-
-This prints `sandbox-exec` (macOS), `bwrap` (Linux with bubblewrap
-installed and permitted), or `none`. With `none`, a command that runs
-`python3` can reach the network and any file your account can. On Linux you
-can install bubblewrap with your package manager (for example
-`sudo apt install bubblewrap`).
-
-On Windows it always prints `none`: there is no OS jail there, so the
-allowlist, the scrubbed environment and the timeout are the only limits.
-The shell and the allowed programs (`grep`, `sort`, `awk` and the rest)
-come from Git for Windows, so it must be installed; without it every
-command is rejected with a message that says so. Commands are written as on
-Linux (`grep`, `wc -l`, pipes, `python3 -c '...'`); `python3` is the Python
-that `uv` installed, without the project's packages. Line endings in a
-command's output are normalized to `\n`.
-
-Each command runs in a workspace directory that holds `emails.jsonl` and
-`docs/`. Here-documents (`<<EOF`) are rejected; multi-line Python goes in
-`python3 -c '...'`.
-
-## The simulated-user evaluation
-
-```sh
-uv run python -m cs329z_hw1.simulation --slice 3   # the first 3 personas
-uv run python -m cs329z_hw1.simulation             # all public personas
-```
-
-This plays each persona in `tests/fixtures/personas/` against the agent
-behind `run_agent_session` and saves the conversations under `runs/`. Pass a
-directory as the first argument to use other personas. See
-`uv run python -m cs329z_hw1.simulation --help` for the options.
-
-## Chatting with your agent
-
-Once `run_agent_session` works, you can talk to your agent in the terminal.
-
-```sh
-uv run python -m cs329z_hw1.chat [--mode confirm|auto] [--memory-dir DIR]
-```
-
-## Acknowledgements
-
-This assignment was designed and built by Michael Ryan for Stanford's
-CS329Z Engineering AI Agents course with lots of help from Claude Fable 5.1.
-We owe a debt of gratitude to the various people who shared thoughts and
-feedback on this assignment. In particular we would like to highlight Houjun
-(Jack) Liu, Owen Queen, Shreyas Sharma, and Anantharaman Iyer for completing a
-preliminary version of the assignment and offering invaluable feedback.
-
-If you would like to use this assignment for your course you are welcome to
-do so with brief attribution. It is released under the MIT license (see
-`LICENSE`).
+Original assignment starter, tests, data, and simulation harness were designed by **Michael Ryan** for **Stanford CS329Z (Engineering AI Agents)** and released under the **MIT License** (see [`LICENSE`](LICENSE)).

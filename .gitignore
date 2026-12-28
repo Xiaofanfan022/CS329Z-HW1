@@ -2,9 +2,12 @@
 .venv/
 __pycache__/
 .pytest_cache/
+pytest-of-*/
 .lm_cache/
 data/emails/
 data/raw/
 runs/
+cs329z_assignment1_harness.zh-CN.md
+output/pdf/personal/
 *.pyc
 .DS_Store

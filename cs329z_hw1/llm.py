@@ -16,10 +16,11 @@ What the wrapper does for you:
   the sampling settings, and the exact messages. Re-running unchanged code
   costs nothing.
 * Cost ledger. Every call that reaches the provider is appended to
-  ``.lm_cache/ledger.jsonl`` with its token counts and dollar cost.
+  ``.lm_cache/ledger.jsonl`` with its token counts and dollar cost if known.
   ``uv run python -m cs329z_hw1.llm`` prints a spending report.
-* Budget stop. If ``CS329Z_BUDGET_USD`` is set, the wrapper raises
-  ``BudgetExceeded`` instead of making a call once the ledger total passes it.
+* Budget stop. OpenRouter calls stop at ``CS329Z_BUDGET_USD``. For a custom
+  service, configure limits at the provider. A local USD cap blocks uncached
+  custom requests because the course price table does not apply to them.
 * Truncation. A call that stops because the model reached ``max_tokens``
   raises ``OutputTruncated`` instead of returning the cut-off text. The
   exception carries the text produced so far (``.text``) and the token
@@ -37,6 +38,7 @@ import json
 import os
 import threading
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -52,9 +54,7 @@ DEFAULT_MODELS = {
     "judge": "openai/gpt-6-sol",  # scores evaluation transcripts
 }
 
-# Calls go to OpenRouter, which fronts many providers behind one
-# OpenAI-compatible API. Model names carry the provider as a prefix
-# ("openai/gpt-6-luna"); https://openrouter.ai/models lists them.
+# 未配置自定义服务时，保持课程原有的 OpenRouter 调用方式。
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
 
 # Reasoning effort requested from models that accept it (GPT-5 and GPT-6).
@@ -130,7 +130,12 @@ def resolve_model(role_or_model: str | None = None) -> str:
     """
     name = role_or_model or "grading"
     if name in DEFAULT_MODELS:
-        return os.environ.get(f"CS329Z_{name.upper()}_MODEL", DEFAULT_MODELS[name])
+        # 主模型、模拟用户、裁判可共用 LLM_MODEL_ID，也可分别指定模型。
+        return (
+            os.getenv(f"CS329Z_{name.upper()}_MODEL")
+            or os.getenv("LLM_MODEL_ID")
+            or DEFAULT_MODELS[name]
+        )
     return name
 
 
@@ -163,7 +168,7 @@ def _load_env() -> None:
         from dotenv import load_dotenv
     except ImportError:  # pragma: no cover
         return
-    load_dotenv(REPO_ROOT / ".env")
+    load_dotenv(REPO_ROOT / ".env", encoding="utf-8-sig")
 
 
 _ledger_lock = threading.Lock()
@@ -189,7 +194,8 @@ def read_ledger() -> list[dict]:
 
 
 def total_spend() -> float:
-    return sum(row.get("cost_usd", 0.0) for row in read_ledger())
+    """Sum known charges only. Unpriced calls are marked in the ledger."""
+    return sum(row.get("cost_usd") or 0.0 for row in read_ledger())
 
 
 def _append_ledger(row: dict) -> None:
@@ -247,8 +253,17 @@ class LM:
         salt: str = "",
     ) -> None:
         _load_env()
+        # 地址、模型和密钥必须成套使用，避免将某个服务的密钥发给另一个服务。
+        settings = ("LLM_BASE_URL", "LLM_MODEL_ID", "LLM_API_KEY")
+        self.custom = any(os.getenv(name) for name in settings)
+        if self.custom:
+            missing = [name for name in settings if not os.getenv(name, "").strip()]
+            if missing:
+                raise ValueError("Missing custom LLM settings: " + ", ".join(missing))
+        self.base_url = os.environ["LLM_BASE_URL"].rstrip("/") if self.custom else OPENROUTER_URL
         self.model = resolve_model(model)
-        _price(self.model)  # fail now, not after a paid call, if the price is unknown
+        if not self.custom:
+            _price(self.model)
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.tag = tag
@@ -280,11 +295,15 @@ class LM:
         text, usage = self._complete(messages)
         elapsed = time.time() - start
         cost = usage.get("cost")
-        if cost is None:
+        if cost is None and not self.custom:
             cost = cost_usd(self.model, usage["input"], usage["cached"], usage["output"])
+        if cost is None:
+            # 其他供应商的费率可能与课程价目表不同。账本用 null 表示未知，
+            # 保留数值型的小计，兼容 show 和 simulation 中的求和与格式化。
+            warnings.warn("API did not report USD cost. Totals exclude unpriced calls.", stacklevel=1)
         self.input_tokens += usage["input"]
         self.output_tokens += usage["output"]
-        self.cost_usd += cost
+        self.cost_usd += cost or 0.0
         self.seconds += elapsed
         truncated = usage.get("finish_reason") == "length"
         _append_ledger(
@@ -330,9 +349,12 @@ class LM:
     # -- internals --------------------------------------------------------
 
     def _key(self, messages: list[Message]) -> str:
-        effort = os.environ.get("CS329Z_REASONING_EFFORT", DEFAULT_REASONING_EFFORT)
+        # 只把服务地址加入哈希，不记录密钥。原版的缓存键保持不变。
+        provider = self.base_url if self.custom else os.environ.get(
+            "CS329Z_REASONING_EFFORT", DEFAULT_REASONING_EFFORT
+        )
         blob = json.dumps(
-            [self.model, self.temperature, self.max_tokens, effort, self.salt, messages],
+            [self.model, self.temperature, self.max_tokens, provider, self.salt, messages],
             sort_keys=True,
             ensure_ascii=False,
         )
@@ -342,6 +364,11 @@ class LM:
         cap = os.environ.get("CS329Z_BUDGET_USD")
         if not cap:
             return
+        if self.custom:
+            raise BudgetExceeded(
+                "CS329Z_BUDGET_USD requires known pricing. For a custom API, set a provider "
+                "spending limit before removing CS329Z_BUDGET_USD."
+            )
         spent = total_spend()
         if spent >= float(cap):
             raise BudgetExceeded(
@@ -353,31 +380,37 @@ class LM:
         if self._client is None:
             from openai import OpenAI
 
-            key = os.environ.get("OPENROUTER_API_KEY")
+            key_name = "LLM_API_KEY" if self.custom else "OPENROUTER_API_KEY"
+            key = os.environ.get(key_name)
             if not key:
-                raise RuntimeError(
-                    "OPENROUTER_API_KEY is not set. Copy .env.example to .env and add your key."
-                )
+                raise RuntimeError(f"{key_name} is not set. Add it to .env.")
+            options = {}
+            if not self.custom:
+                options["default_headers"] = {"X-Title": "CS329Z HW1"}
+            elif os.getenv("LLM_DIRECT") == "1":
+                # 仅此客户端使用本机直连，不修改全局代理或其他工具的网络设置。
+                from openai import DefaultHttpxClient
+                options["http_client"] = DefaultHttpxClient(trust_env=False)
             self._client = OpenAI(
-                base_url=OPENROUTER_URL,
+                base_url=self.base_url,
                 api_key=key,
                 max_retries=6,
                 timeout=120,
-                default_headers={"X-Title": "CS329Z HW1"},
+                **options,
             )
         kwargs: dict = {
             "model": self.model,
             "messages": messages,
             "max_tokens": self.max_tokens,
-            # OpenRouter extensions: the reasoning effort, and the request
-            # that the response carry the cost of the call.
-            "extra_body": {"usage": {"include": True}},
         }
         if self.model not in _NO_TEMPERATURE:
             kwargs["temperature"] = self.temperature
-        effort = os.environ.get("CS329Z_REASONING_EFFORT", DEFAULT_REASONING_EFFORT)
-        if effort and self.model not in _NO_EFFORT:
-            kwargs["extra_body"]["reasoning"] = {"effort": effort}
+        if not self.custom:
+            # usage.include 和 reasoning.effort 是 OpenRouter 的扩展字段。
+            kwargs["extra_body"] = {"usage": {"include": True}}
+            effort = os.environ.get("CS329Z_REASONING_EFFORT", DEFAULT_REASONING_EFFORT)
+            if effort and self.model not in _NO_EFFORT:
+                kwargs["extra_body"]["reasoning"] = {"effort": effort}
         try:
             response = self._client.chat.completions.create(**kwargs)
         except Exception as exc:  # some models reject temperature or reasoning effort
@@ -386,7 +419,7 @@ class LM:
                 _NO_TEMPERATURE.add(self.model)
                 kwargs.pop("temperature")
                 response = self._client.chat.completions.create(**kwargs)
-            elif "reasoning" in text and "reasoning" in kwargs["extra_body"]:
+            elif "reasoning" in text and "reasoning" in kwargs.get("extra_body", {}):
                 _NO_EFFORT.add(self.model)
                 kwargs["extra_body"].pop("reasoning")
                 response = self._client.chat.completions.create(**kwargs)
@@ -400,9 +433,9 @@ class LM:
         out_details = getattr(u, "completion_tokens_details", None)
         reasoning = getattr(out_details, "reasoning_tokens", 0) or 0
         usage = {
-            "input": u.prompt_tokens,
+            "input": getattr(u, "prompt_tokens", 0) or 0,
             "cached": cached,
-            "output": u.completion_tokens,
+            "output": getattr(u, "completion_tokens", 0) or 0,
             "reasoning": reasoning,
             "finish_reason": getattr(choice, "finish_reason", None),
         }
@@ -497,28 +530,35 @@ def spending_report(rows: list[dict] | None = None) -> str:
         short = model.split("-20")[0]  # drop the snapshot date
         tag_key = f"{row.get('tag') or '(untagged)'} [{short}]"
         for table, key in ((by_model, model), (by_tag, tag_key)):
-            agg = table.setdefault(key, {"calls": 0, "cut": 0, "in": 0, "out": 0, "usd": 0.0, "sec": 0.0})
+            agg = table.setdefault(key, {"calls": 0, "cut": 0, "in": 0, "out": 0, "usd": 0.0, "sec": 0.0, "unknown": 0})
             agg["calls"] += 1
             agg["cut"] += row.get("finish_reason") == "length"
             agg["in"] += row.get("input_tokens", 0)
             agg["out"] += row.get("output_tokens", 0)
-            agg["usd"] += row.get("cost_usd", 0.0)
+            agg["usd"] += row.get("cost_usd") or 0.0
+            agg["unknown"] += row.get("cost_usd") is None
             agg["sec"] += row.get("seconds", 0.0)
     lines = []
     for title, table in (("By model", by_model), ("By tag and model", by_tag)):
         lines.append(title)
         lines.append(f"  {'name':<72}{'calls':>7}{'cut':>5}{'in tok':>12}{'out tok':>10}{'USD':>9}{'sec':>8}")
         for key, agg in sorted(table.items(), key=lambda kv: -kv[1]["usd"]):
+            usd = "unknown" if agg["unknown"] else f"{agg['usd']:.3f}"
             lines.append(
                 f"  {key[-71:]:<72}{agg['calls']:>7}{agg['cut'] or '':>5}{agg['in']:>12}{agg['out']:>10}"
-                f"{agg['usd']:>9.3f}{agg['sec']:>8.0f}"
+                f"{usd:>9}{agg['sec']:>8.0f}"
             )
         lines.append("")
-    total = sum(r.get("cost_usd", 0.0) for r in rows)
+    total = sum(r.get("cost_usd") or 0.0 for r in rows)
+    unknown = sum(r.get("cost_usd") is None for r in rows)
+    amount = f"${total:.3f}" if not unknown else f"USD unknown ({unknown} unpriced calls)"
+    if 0 < unknown < len(rows):
+        lines.append(f"Known charges only: ${total:.3f}")
     cut = sum(r.get("finish_reason") == "length" for r in rows)
-    lines.append(f"Total: {len(rows)} calls, ${total:.3f}" + (f"; {cut} cut off at max_tokens" if cut else ""))
+    lines.append(f"Total: {len(rows)} calls, {amount}" + (f"; {cut} cut off at max_tokens" if cut else ""))
     return "\n".join(lines)
 
 
 if __name__ == "__main__":  # uv run python -m cs329z_hw1.llm
+    _load_env()
     print(spending_report())
